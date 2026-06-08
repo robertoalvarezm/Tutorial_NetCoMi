@@ -1,0 +1,993 @@
+---
+title: "Tutorial de NetCoMi: construcción, análisis y comparación de redes microbianas"
+subtitle: "Network Construction and Comparison for Microbiome Data (v1.2.0)"
+author: "Material docente — Biología cuantitativa"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-title: "Contenido"
+    number-sections: true
+    code-fold: false
+    code-tools: true
+    code-copy: true
+    theme: cosmo
+    fig-width: 8
+    fig-height: 7
+    df-print: paged
+  pdf:
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 6
+execute:
+  warning: false
+  message: false
+  eval: TRUE      # ← Cambia a TRUE para EJECUTAR el código (requiere NetCoMi instalado)
+  echo: true
+bibliography: []
+---
+
+```{r}
+#| label: setup
+#| include: false
+# Opciones globales de knitr. El argumento eval del bloque YAML controla
+# si los chunks se ejecutan. Mientras exploras el tutorial sin tener NetCoMi
+# instalado, déjalo en FALSE (la página se renderiza igual). Cuando quieras
+# reproducir resultados, cambia execute: eval: true arriba.
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+```
+
+::: {.callout-note}
+## Cómo usar este documento
+Este `.qmd` está pensado para dos públicos a la vez. El cuerpo es accesible para
+quien apenas empieza con R y redes; los recuadros **"Para profundizar"** añaden
+detalle estadístico para nivel posgrado. Todo el código forma **un solo flujo
+coherente**: los objetos creados en una sección se reutilizan en las siguientes.
+Para *ejecutar* el código necesitas tener NetCoMi instalado (ver §1) y cambiar
+`eval: true` en el encabezado YAML.
+:::
+
+::: {.callout-important}
+## Medido vs. inferido (idea pedagógica central)
+Una red microbiana **no es un dato observado**: es un objeto *inferido*. Lo único
+que medimos directamente son **conteos de lecturas** (p. ej. de 16S rRNA). Cada
+arista es el resultado de una cadena de decisiones —tratamiento de ceros,
+normalización, medida de asociación, esparsificación— que el analista *impone*.
+A lo largo del tutorial marcaremos qué es **medido** (conteos) y qué es
+**inferido o supuesto** (asociaciones, módulos, hubs, diferencias entre grupos).
+Cambiar un eslabón de esa cadena puede cambiar la red por completo.
+:::
+
+# Instalación y datos de ejemplo
+
+NetCoMi vive en GitHub (también en Bioconda) y depende de dos paquetes que
+también están solo en GitHub: **SpiecEasi** y **SPRING**. Conviene instalarlos
+primero.
+
+```{r}
+#| label: instalacion
+#| eval: false
+# Paquetes necesarios para instalar desde GitHub y Bioconductor
+install.packages("devtools")
+install.packages("BiocManager")
+
+# Dependencias que solo están en GitHub (instalar ANTES que NetCoMi)
+devtools::install_github("zdk123/SpiecEasi")
+devtools::install_github("GraceYoon/SPRING")
+
+# NetCoMi (toma repos de CRAN + Bioconductor para resolver dependencias)
+devtools::install_github("stefpeschel/NetCoMi",
+                         repos = c("https://cloud.r-project.org/",
+                                   BiocManager::repositories()))
+
+# Alternativa con conda:
+# conda install -c bioconda -c conda-forge r-netcomi
+```
+
+Algunos paquetes son opcionales según el método que elijas (p. ej. `zCompositions`,
+`metagenomeSeq`, `DESeq2`, `ccrepe`, `propr`, `LaplacesDemon`). Puedes instalarlos
+todos de una vez:
+
+```{r}
+#| label: instalacion-opcionales
+#| eval: false
+NetCoMi::installNetCoMiPacks()
+# Si no lo haces, NetCoMi instala cada paquete cuando una función lo necesita.
+```
+
+::: {.callout-tip}
+## Para profundizar — ¿por qué tantas dependencias?
+NetCoMi no reimplementa los estimadores: **orquesta** otros paquetes. SparCC y la
+transformación clr provienen de `SpiecEasi`; SPRING de su propio paquete; las
+distancias ecológicas de `vegan`; el reemplazo de ceros de `zCompositions`. Esto
+es deliberado: cada paso del flujo (zeros → normalización → asociación →
+esparsificación → transformación a disimilitud) es **modular** e intercambiable.
+:::
+
+Cargamos el paquete y los dos conjuntos de datos del *American Gut Project* que
+trae SpiecEasi. Los usaremos durante todo el tutorial.
+
+```{r}
+#| label: carga-datos
+
+library(rbiom)
+library(NetCoMi)
+
+# amgut1.filt: matriz de conteos (muestras en filas, OTUs en columnas)
+data("amgut1.filt")
+
+# amgut2.filt.phy: objeto phyloseq con tabla de OTUs, metadatos y taxonomía
+data("amgut2.filt.phy")
+
+dim(amgut1.filt)        # MEDIDO: nº de muestras × nº de OTUs
+amgut2.filt.phy         # phyloseq: 138 taxa, 296 muestras, taxonomía
+```
+
+NetCoMi acepta como entrada (`data`) una **matriz/data.frame de conteos** con
+muestras en filas, o directamente un objeto **`phyloseq`**. Más adelante veremos
+que también puede recibir una matriz de asociación ya calculada.
+
+::: {.callout-note}
+## Flujo de trabajo en tres funciones
+Las funciones centrales se ejecutan **siempre en este orden**:
+
+1. `netConstruct()` → construye la(s) red(es) a partir de conteos.
+2. `netAnalyze()`   → calcula propiedades (centralidades, módulos, hubs…).
+3. `netCompare()`   → compara dos redes con pruebas estadísticas.
+
+Adicionalmente, `diffnet()` se aplica al objeto de `netConstruct()` para obtener
+una **red diferencial** (solo aristas que cambian entre grupos).
+:::
+
+---
+
+# `netConstruct()` — construcción de redes {#sec-construct}
+
+Esta es la función más importante y la que más decisiones concentra. La firma
+completa (NetCoMi 1.2.0) es:
+
+```{r}
+#| label: firma-netconstruct
+#| eval: false
+netConstruct(data, data2 = NULL, dataType = "counts", group = NULL,
+             matchDesign = NULL, taxRank = NULL,
+             # Medida de asociación / disimilitud:
+             measure = "spieceasi", measurePar = NULL,
+             # Preprocesamiento:
+             jointPrepro = NULL,
+             filtTax = "none", filtTaxPar = NULL,
+             filtSamp = "none", filtSampPar = NULL,
+             zeroMethod = "none", zeroPar = NULL,
+             normMethod = "none", normPar = NULL,
+             # Esparsificación:
+             sparsMethod = "t-test", thresh = 0.3, alpha = 0.05,
+             adjust = "adaptBH", trueNullMethod = "convest",
+             lfdrThresh = 0.2, nboot = 1000L, assoBoot = NULL,
+             cores = 1L, logFile = "log.txt",
+             softThreshType = "signed", softThreshPower = NULL,
+             softThreshCut = 0.8, kNeighbor = 3L, knnMutual = FALSE,
+             # Transformación a disimilitud:
+             dissFunc = "signed", dissFuncPar = NULL,
+             simFunc = NULL, simFuncPar = NULL,
+             scaleDiss = TRUE, weighted = TRUE,
+             # Otros:
+             sampleSize = NULL, verbose = 2, seed = NULL)
+```
+
+El pipeline interno tiene cinco etapas conceptuales:
+
+> **conteos → filtrado → tratamiento de ceros → normalización → asociación → esparsificación → (dis)similitud → red**
+
+## Concepto: ¿por qué no usar correlación de Pearson "a secas"?
+
+Los datos de secuenciación son **composicionales**: el número total de lecturas
+por muestra es un artefacto técnico (profundidad de secuenciación), no una
+abundancia absoluta. Por construcción, las abundancias relativas suman 1, lo que
+induce **correlaciones espurias** (si un taxón sube, los demás "bajan"
+mecánicamente). Por eso NetCoMi ofrece tanto correlaciones clásicas (sobre datos
+transformados con clr) como métodos diseñados para composiciones (SparCC, SPRING,
+SpiecEasi, gCoda, propr).
+
+::: {.callout-tip}
+## Para profundizar — log-ratios
+La transformación **clr** (centered log-ratio) mapea la composición al espacio
+real restando la media geométrica logarítmica de cada muestra:
+$\text{clr}(x)_i = \log\!\big(x_i / g(x)\big)$ con $g(x)$ la media geométrica.
+SparCC y SpiecEasi asumen además **esparsidad** (la mayoría de taxa no
+interactúan); SpiecEasi/SPRING estiman *dependencia condicional* (grafo gaussiano),
+no mera correlación marginal. Esa diferencia —marginal vs. condicional— cambia la
+interpretación de cada arista.
+:::
+
+## Argumentos clave
+
+### Medida de asociación o disimilitud (`measure`)
+
+| Valor de `measure` | Qué estima | Cuándo usarlo |
+|---|---|---|
+| `"pearson"`, `"spearman"`, `"bicor"` | Correlación marginal (sobre datos normalizados) | Rápido; combínalo con `normMethod="clr"` |
+| `"sparcc"` | Correlación composicional aproximada | Estándar clásico, robusto, interpretable |
+| `"cclasso"`, `"ccrepe"` | Correlación corregida por composición | Alternativas a SparCC |
+| `"spieceasi"` (def.) | Dependencia **condicional** (grafo gaussiano, glasso/mb) | Redes dispersas; controla asociaciones indirectas |
+| `"spring"` | Dependencia condicional con datos semicontinuos | Maneja ceros y composición internamente |
+| `"gcoda"` | Dependencia condicional composicional | Variante bayesiana de grafo gaussiano |
+| `"propr"` | Proporcionalidad (ρ, φ) | Marco composicional puro |
+| `"bray"`, `"kld"`, `"jsd"`, `"aitchison"`, `"euclidean"` | **Disimilitud entre muestras** | Redes de muestras, no de taxa (ver §6) |
+
+`measurePar` recibe una lista con parámetros del método (p. ej.
+`list(nlambda = 10, rep.num = 10)` para SPRING/SpiecEasi).
+
+### Tratamiento de ceros (`zeroMethod`) y normalización (`normMethod`)
+
+| `zeroMethod` | Idea |
+|---|---|
+| `"none"` | No tocar los ceros |
+| `"pseudo"` / `"pseudoZO"` | Sumar un pseudoconteo (a todo, o solo a los ceros) |
+| `"multRepl"` | Reemplazo multiplicativo (`zCompositions`) |
+| `"alrEM"` | Algoritmo EM sobre log-ratios alr |
+| `"bayesMult"` | Reemplazo bayesiano-multiplicativo (`cmultRepl`) |
+
+| `normMethod` | Idea |
+|---|---|
+| `"none"` | Sin normalizar |
+| `"TSS"` | Total Sum Scaling (proporciones) |
+| `"CSS"` | Cumulative Sum Scaling (`metagenomeSeq`) |
+| `"COM"` | Common Sum Scaling |
+| `"rarefy"` | Rarefacción (`vegan::rrarefy`) |
+| `"VST"` | Transformación estabilizadora de varianza (`DESeq2`) |
+| `"clr"` | Centered log-ratio (requiere ceros tratados) |
+
+::: {.callout-warning}
+## Errores comunes con ceros y clr
+`clr` toma logaritmos: **falla con ceros**. Si pides `normMethod = "clr"` sin
+tratar ceros, NetCoMi te avisará y aplicará un reemplazo por defecto. Métodos como
+**SPRING** manejan ceros y normalización *internamente*: en ese caso debes poner
+`zeroMethod = "none"`, `normMethod = "none"` y `sparsMethod = "none"`.
+:::
+
+### Esparsificación (`sparsMethod`)
+
+Convierte la matriz densa de asociaciones en una red dispersa (decide qué aristas
+sobreviven).
+
+| `sparsMethod` | Criterio | Argumentos relevantes |
+|---|---|---|
+| `"none"` | No esparsificar (red densa o ya dispersa) | — |
+| `"threshold"` | Conservar aristas con \|asociación\| ≥ umbral | `thresh` (def. 0.3) |
+| `"t-test"` (def.) | Prueba t de significancia de la asociación | `alpha`, `adjust` |
+| `"bootstrap"` | Significancia por remuestreo bootstrap | `nboot`, `cores` |
+| `"knn"` | k vecinos más cercanos | `kNeighbor`, `knnMutual` |
+| `"softThreshold"` | Umbral suave estilo WGCNA | `softThreshType`, `softThreshPower`, `softThreshCut` |
+
+`adjust` controla la corrección por pruebas múltiples (`"adaptBH"` por defecto,
+`"lfdr"`, o cualquiera de `p.adjust`).
+
+### Transformación a disimilitud (`dissFunc`)
+
+Las asociaciones se convierten en **distancias** para poder dibujar y calcular
+caminos. Con `dissFunc = "signed"`, dos taxa fuertemente **negativos** quedan muy
+*distantes* (baja similitud → arista débil); con `"unsigned"` solo importa la
+magnitud.
+
+## Ejemplo 1 — red única con SPRING
+
+Construimos una red de asociación entre los 50 taxa más frecuentes usando SPRING
+(que estima dependencia condicional y maneja ceros/normalización por sí mismo).
+
+```{r}
+#| label: net-single-spring
+net_spring <- netConstruct(
+  amgut1.filt,
+  measure        = "spring",
+  measurePar     = list(nlambda = 10, rep.num = 10),
+  filtTax        = "highestFreq",                 # filtra taxa…
+  filtTaxPar     = list(highestFreq = 50),        # …los 50 más frecuentes
+  filtSamp       = "totalReads",                  # filtra muestras…
+  filtSampPar    = list(totalReads = 1000),       # …con ≥1000 lecturas
+  normMethod     = "none",                        # SPRING normaliza internamente
+  zeroMethod     = "none",                         # SPRING trata ceros internamente
+  sparsMethod    = "none",                         # SPRING ya devuelve red dispersa
+  dissFunc       = "signed",
+  verbose        = 3,
+  seed           = 123456                          # ← reproducibilidad
+)
+```
+
+**Qué esperar en la salida:** mensajes de "Checking input arguments… Done",
+"Data filtering… 50 taxa and N samples remaining", "Calculate 'spring'
+associations… Done". El objeto resultante es de clase `microNet` y contiene,
+entre otras cosas, las matrices de asociación (`assoEst1`) y de adyacencia.
+
+::: {.callout-warning}
+## Errores comunes
+- **`subscript out of bounds` con SPRING**: suele ocurrir cuando, tras filtrar,
+  quedan muy pocas muestras o taxa. Relaja los filtros (`totalReads`, `highestFreq`).
+- Olvidar `seed`: SPRING/SpiecEasi usan submuestreo aleatorio (StARS); sin semilla
+  **la red no es reproducible**.
+:::
+
+## Ejemplo 2 — red única con SparCC + umbral
+
+Misma idea, pero con SparCC y esparsificación por umbral fijo. Aquí los ceros y la
+normalización **sí** los maneja NetCoMi.
+
+```{r}
+#| label: net-single-sparcc
+net_sparcc <- netConstruct(
+  amgut1.filt,
+  measure     = "sparcc",
+  filtTax     = "highestVar",
+  filtTaxPar  = list(highestVar = 50),
+  zeroMethod  = "none",
+  normMethod  = "none",
+  sparsMethod = "threshold",      # conservar |r| ≥ thresh
+  thresh      = 0.3,
+  dissFunc    = "signed",
+  verbose     = 2,
+  seed        = 123456
+)
+```
+
+## Ejemplo 3 (DOS redes) — preparación para comparar
+
+Para **comparar** dos grupos necesitamos construir las dos redes *a la vez*, con
+exactamente el mismo preprocesamiento. Hay dos vías equivalentes.
+
+**Vía A — dos objetos `phyloseq` en `data` y `data2`:** dividimos por la variable
+`SEASONAL_ALLERGIES` (alergias estacionales sí/no). Filtramos para **igualar los
+tamaños muestrales**, requisito de comparabilidad.
+
+```{r}
+#| label: net-two-groups
+# Separar el phyloseq en dos grupos
+amgut_yes <- phyloseq::subset_samples(amgut2.filt.phy, SEASONAL_ALLERGIES == "yes")
+amgut_no  <- phyloseq::subset_samples(amgut2.filt.phy, SEASONAL_ALLERGIES == "no")
+
+# Igualar tamaños: tomar de cada grupo las n muestras (n = tamaño del grupo menor)
+# con mayor frecuencia, para asegurar comparabilidad.
+n_yes <- phyloseq::nsamples(amgut_yes)
+
+net_season <- netConstruct(
+  data        = amgut_yes,
+  data2       = amgut_no,
+  measure     = "pearson",
+  filtSamp    = "highestFreq",
+  filtSampPar = list(highestFreq = n_yes),
+  filtTax     = "highestVar",
+  filtTaxPar  = list(highestVar = 50),
+  zeroMethod  = "multRepl",          # tratar ceros (clr lo exige)
+  normMethod  = "clr",               # log-ratio centrado
+  sparsMethod = "t-test",
+  adjust      = "adaptBH",
+  dissFunc    = "signed",
+  verbose     = 2,
+  seed        = 123456
+)
+```
+
+**Vía B — una sola matriz + vector `group`:** alternativamente, pasas una matriz
+de conteos y un vector que indica el grupo de cada muestra.
+
+```{r}
+#| label: net-two-groups-vector
+#| eval: false
+countMat  <- t(phyloseq::otu_table(amgut2.filt.phy)@.Data) # muestras en filas
+group_vec <- phyloseq::get_variable(amgut2.filt.phy, "SEASONAL_ALLERGIES")
+# net <- netConstruct(countMat, group = group_vec, measure = "pearson",
+#                     normMethod = "clr", zeroMethod = "multRepl",
+#                     sparsMethod = "threshold", thresh = 0.3, seed = 123456)
+```
+
+::: {.callout-tip}
+## Para profundizar — `jointPrepro`
+Cuando construyes dos redes, `jointPrepro` decide si el filtrado/normalización se
+hace **conjuntamente** (sobre los datos combinados) o por separado en cada grupo.
+Por defecto es `TRUE` si usas `group` y `FALSE` si pasas `data` + `data2`. Afecta
+qué taxa quedan en común y, por tanto, la comparabilidad nodo a nodo.
+:::
+
+## Ejercicios — §2
+
+1. **(básico)** Reconstruye `net_sparcc` cambiando `thresh` a 0.4 y luego a 0.2.
+   ¿Cómo cambia el número de taxa/aristas que sobreviven? (Pista: observa los
+   mensajes con `verbose = 2`.)
+2. **(intermedio)** Repite el Ejemplo 1 con `measure = "spieceasi"` en lugar de
+   SPRING. ¿Qué argumentos de `zeroMethod`/`normMethod` debes dejar en `"none"`?
+3. **(avanzado)** Construye dos veces la misma red SPRING **sin** fijar `seed`.
+   Compara las matrices de adyacencia (`net$adjaMat1`). ¿Son idénticas? Explica el
+   papel de StARS en la (no) reproducibilidad.
+
+---
+
+# `netAnalyze()` — análisis de la red {#sec-analyze}
+
+Calcula propiedades estructurales sobre el objeto `microNet`. Si éste contiene dos
+redes, las analiza **simultáneamente** con los mismos parámetros.
+
+```{r}
+#| label: firma-netanalyze
+#| eval: false
+netAnalyze(net,
+           centrLCC = TRUE, weightDeg = FALSE,
+           normDeg = TRUE, normBetw = TRUE, normClose = TRUE,
+           clustMethod = NULL, clustPar = NULL, clustPar2 = NULL,
+           weightClustCoef = TRUE,
+           hubPar = "eigenvector", hubQuant = 0.95, lnormFit = FALSE,
+           graphlet = TRUE, orbits = c(0,2,5,7,8,10,11,6,9,4,1),
+           gcmHeat = TRUE, gcmHeatLCC = TRUE,
+           avDissIgnoreInf = FALSE, sPathAlgo = "dijkstra", sPathNorm = TRUE,
+           normNatConnect = TRUE, connectivity = TRUE, verbose = 1)
+```
+
+| Argumento | Qué hace | Valores típicos |
+|---|---|---|
+| `centrLCC` | Calcular centralidades solo en la componente conexa mayor (LCC) | `TRUE` (def.) |
+| `clustMethod` | Algoritmo de comunidades | `"cluster_fast_greedy"`, `"cluster_louvain"`, `"hierarchical"`… |
+| `hubPar` | Centralidad(es) para definir *hubs* | `"eigenvector"` (def.), `"degree"`, `"betweenness"`, `"closeness"` |
+| `hubQuant` | Cuantil que define "alto" para ser hub | `0.95` (def.) |
+| `weightDeg` | Usar grado ponderado | `FALSE`; auto `TRUE` si la red es densa |
+| `graphlet`, `gcmHeat` | Calcular órbitas/GCM y dibujar su heatmap | `TRUE` |
+
+```{r}
+#| label: analyze
+props_season <- netAnalyze(
+  net_season,
+  centrLCC    = TRUE,
+  clustMethod = "cluster_fast_greedy",
+  hubPar      = "eigenvector",
+  hubQuant    = 0.95,
+  normDeg     = TRUE,
+  gcmHeat     = FALSE,        # no dibujar el heatmap del GCM ahora
+  verbose     = 1
+)
+
+summary(props_season,
+        showCentr = c("degree", "between", "closeness", "eigenvector"),
+        numbNodes = 5L, digits = 3L)
+```
+
+**Qué devuelve `summary`:** tamaños de componentes, **propiedades globales**
+(coeficiente de clustering, modularidad, densidad, conectividad natural,
+disimilitud y longitud de camino promedio…) y, por cada centralidad, los nodos más
+centrales. Los **hubs** se reportan aparte.
+
+::: {.callout-tip}
+## Para profundizar — definiciones que conviene no confundir
+- **Coef. de clustering global**: promedio del coeficiente local (versión Barrat si
+  es ponderado). Mide "transitividad" (¿los vecinos de un nodo son vecinos entre sí?).
+- **Modularidad**: qué tan bien separan los módulos detectados a la red; depende del
+  `clustMethod`, así que es una propiedad **del clustering**, no solo de la red.
+- **Conectividad natural**: robustez espectral (promedio exponencial de autovalores).
+- **GCM/órbitas (graphlets)**: huella topológica fina basada en subgrafos de 2–4 nodos;
+  base de la distancia GCD que usaremos en `netCompare`.
+
+Todas estas son magnitudes **inferidas** sobre una red que a su vez fue inferida.
+:::
+
+## Ejercicios — §3
+
+1. **(básico)** Cambia `hubPar` a `c("degree","eigenvector")`. ¿Disminuye el número
+   de hubs? ¿Por qué (pista: deben superar el cuantil en *ambas* medidas)?
+2. **(intermedio)** Compara `clustMethod = "cluster_louvain"` vs.
+   `"cluster_fast_greedy"`: ¿cambian la modularidad y el número de módulos?
+3. **(avanzado)** Pon `centrLCC = FALSE`. Explica por qué algunos nodos pasan a tener
+   centralidad de cercanía/intermediación cero.
+
+---
+
+# `netCompare()` — comparación estadística de dos redes {#sec-compare}
+
+Aquí está el corazón de NetCoMi. `netCompare()` toma el objeto `microNetProps`
+(salida de `netAnalyze` con **dos** redes) y cuantifica **si las redes difieren**,
+combinando cuatro herramientas: diferencias de propiedades globales y centralidades
+(con prueba de **permutación**), **índice de Jaccard** (solapamiento de nodos
+centrales), **índice de Rand ajustado** (¿coinciden los módulos?) y la **distancia
+de correlación de graphlets (GCD)** (¿coincide la topología fina?).
+
+```{r}
+#| label: firma-netcompare
+#| eval: false
+netCompare(x,
+           permTest = FALSE,           # ← activa la prueba de permutación
+           jaccQuant = 0.75,           # cuantil para nodos "centrales" (Jaccard)
+           lnormFit = NULL,
+           testRand = TRUE,            # prueba de permutación para el ARI
+           nPermRand = 1000L,
+           gcd = TRUE,                 # calcular GCD
+           gcdOrb = c(0,2,5,7,8,10,11,6,9,4,1),
+           verbose = TRUE,
+           nPerm = 1000L,              # nº de permutaciones (si permTest=TRUE)
+           adjust = "adaptBH",         # corrección de p-valores
+           trueNullMethod = "convest",
+           cores = 1L,
+           seed = NULL,
+           # Reutilización de matrices permutadas (ahorra tiempo):
+           fileLoadAssoPerm = NULL, fileLoadCountsPerm = NULL,
+           storeAssoPerm = FALSE, fileStoreAssoPerm = "assoPerm",
+           storeCountsPerm = FALSE,
+           fileStoreCountsPerm = c("countsPerm1","countsPerm2"),
+           returnPermProps = FALSE, returnPermCentr = FALSE)
+```
+
+| Argumento | Qué hace | Valores típicos |
+|---|---|---|
+| `permTest` | Si `TRUE`, prueba de permutación para propiedades globales y centralidades | `FALSE` (rápido) / `TRUE` (riguroso, lento) |
+| `nPerm` | Nº de permutaciones | `1000L` (usa `100L` para practicar) |
+| `adjust` | Corrección por multiplicidad de los p-valores | `"adaptBH"`, `"lfdr"`, `"BH"`… |
+| `jaccQuant` | Umbral (cuantil) para definir "nodos centrales" en el Jaccard | `0.75` |
+| `testRand`, `nPermRand` | Prueba de permutación para el índice de Rand ajustado | `TRUE`, `1000L` |
+| `gcd`, `gcdOrb` | Calcular la GCD y qué órbitas usar | `TRUE` |
+| `storeAssoPerm`, `fileLoadAssoPerm` | Guardar/recargar matrices permutadas | reutilizar para no recomputar |
+| `cores` | Paralelizar permutaciones | `>1` para acelerar |
+
+## Concepto: ¿qué hace la prueba de permutación?
+
+La hipótesis nula es que **no hay diferencia** entre grupos para la propiedad de
+interés: $H_0: c^{(1)}_i - c^{(2)}_i = 0$. Para generar la distribución nula, NetCoMi
+**reasigna al azar** las etiquetas de grupo a las muestras (manteniendo los tamaños),
+**reestima las asociaciones** en cada permutación, y recalcula la diferencia. El
+p-valor es la proporción de diferencias permutadas que igualan o superan la observada.
+
+::: {.callout-important}
+## Medido vs. inferido (otra vez)
+La prueba de permutación es honesta justo porque **reconstruye la red en cada
+permutación**: respeta que la red es inferida. Por eso es cara. El "atajo"
+estadístico de comparar dos redes ya fijadas ignoraría esa incertidumbre.
+:::
+
+## Comparación rápida (sin permutación)
+
+```{r}
+#| label: compare-fast
+comp_season <- netCompare(props_season,
+                          permTest = FALSE,
+                          seed = 123456,
+                          verbose = FALSE)
+
+summary(comp_season,
+        groupNames = c("Sin alergias", "Con alergias"),
+        showCentr  = c("degree", "between", "closeness"),
+        numbNodes  = 5)
+```
+
+**Qué leer en la salida** (`summary`):
+
+- **Global network properties**: tabla con cada propiedad en grupo 1, grupo 2 y su
+  diferencia absoluta.
+- **Jaccard index**: por cada centralidad, qué tan iguales son los conjuntos de
+  nodos más centrales (1 = idénticos, 0 = disjuntos), con p-valores `P(<=Jacc)` y
+  `P(>=Jacc)`.
+- **Adjusted Rand index (ARI)**: si los **módulos** coinciden entre grupos (1 =
+  idénticos; 0 = como dos clusterings al azar), para toda la red y para la LCC.
+- **Graphlet Correlation Distance (GCD)**: distancia topológica fina (0 = topologías
+  idénticas).
+
+::: {.callout-tip}
+## Para profundizar — tres preguntas distintas
+Jaccard, Rand y GCD responden cosas **diferentes** y pueden discrepar:
+Jaccard mira *quiénes* son los nodos importantes; Rand mira *cómo se agrupan*; GCD
+mira *la forma local* de la red sin importar etiquetas. Reportar los tres da una
+imagen mucho más completa que cualquier diferencia global aislada.
+:::
+
+## Comparación rigurosa (con permutación)
+
+Activamos la prueba de permutación. Para que sea reproducible y rápida de
+practicar, usamos pocas permutaciones y **guardamos** las matrices permutadas para
+reutilizarlas.
+
+```{r}
+#| label: compare-perm
+comp_perm <- netCompare(
+  props_season,
+  permTest            = TRUE,
+  nPerm               = 100L,        # en producción: 1000L
+  cores               = 1L,
+  adjust              = "adaptBH",
+  seed                = 123456,
+  storeCountsPerm     = TRUE,
+  fileStoreCountsPerm = c("countsPerm1", "countsPerm2"),
+  storeAssoPerm       = TRUE,
+  fileStoreAssoPerm   = "assoPerm"
+)
+
+summary(comp_perm, groupNames = c("Sin alergias", "Con alergias"))
+```
+
+Ahora la tabla de propiedades globales incluye una columna **p-value**, y cada
+centralidad trae **adj.p-value**. Códigos de significancia al pie: `*** 0.001`,
+`** 0.01`, `* 0.05`, `. 0.1`.
+
+::: {.callout-tip}
+## Reutilizar permutaciones (ahorra mucho tiempo)
+Como guardamos las matrices, podemos **reanalizar con otra corrección** sin
+repetir la parte cara:
+
+```r
+comp_BH <- netCompare(props_season, permTest = TRUE, nPerm = 100L,
+                      adjust = "BH",
+                      fileLoadAssoPerm = "assoPerm", seed = 123456)
+```
+También existe `createAssoPerm()` para generar esas matrices por separado.
+:::
+
+::: {.callout-warning}
+## Errores comunes
+- **Tamaños muestrales desiguales**: si no igualaste los grupos en `netConstruct`,
+  la permutación puede estar sesgada. Por eso filtramos a `highestFreq = n_yes`.
+- **`permTest = TRUE` con `nPerm = 1000` y red grande**: puede tardar *muchísimo*.
+  Usa `cores > 1` y/o guarda las permutaciones.
+- Comparar redes construidas con **preprocesamientos distintos**: la comparación
+  deja de ser válida. Mantén idéntico el pipeline de ambos grupos.
+:::
+
+## Ejercicios — §4
+
+1. **(básico)** Ejecuta `netCompare` con `permTest = FALSE` y `jaccQuant = 0.9`.
+   ¿Cambian los índices de Jaccard? ¿Por qué un cuantil más alto hace los conjuntos
+   más pequeños?
+2. **(intermedio)** Repite la comparación con permutación recargando las matrices
+   (`fileLoadAssoPerm = "assoPerm"`) y `adjust = "BH"`. Compara los p-valores
+   ajustados con los de `adaptBH`.
+3. **(avanzado)** Interpreta un caso donde la **diferencia global** de densidad no
+   sea significativa pero **sí** lo sea el GCD. ¿Qué te dice eso sobre dónde está la
+   diferencia entre redes?
+
+---
+
+# `diffnet()` — redes diferenciales {#sec-diffnet}
+
+Mientras `netCompare` pregunta "¿difieren las redes *en conjunto*?", `diffnet`
+pregunta "¿**qué pares de taxa** cambian su asociación entre grupos?". Conecta solo
+aristas **diferencialmente asociadas**. Se aplica al objeto `microNet`
+(de `netConstruct`), **no** al de `netAnalyze`.
+
+::: {.callout-important}
+La red diferencial se basa en las matrices de asociación **antes de esparsificar**
+(`assoEst1`, `assoEst2`). Por eso, al construir para `diffnet`, suele ponerse
+`sparsMethod = "none"`.
+:::
+
+```{r}
+#| label: firma-diffnet
+#| eval: false
+diffnet(x,
+        diffMethod = "permute",     # "permute" | "fisherTest" | "discordant"
+        discordThresh = 0.8,        # solo para "discordant"
+        n1 = NULL, n2 = NULL,       # tamaños muestrales (para fisherTest con asociaciones)
+        fisherTrans = TRUE,
+        nPerm = 1000L, permPvalsMethod = "pseudo",
+        cores = 1L, verbose = TRUE, seed = NULL,
+        alpha = 0.05, adjust = "lfdr", lfdrThresh = 0.2,
+        trueNullMethod = "convest", pvalsVec = NULL,
+        fileLoadAssoPerm = NULL, fileLoadCountsPerm = NULL,
+        storeAssoPerm = FALSE, fileStoreAssoPerm = "assoPerm",
+        storeCountsPerm = FALSE,
+        fileStoreCountsPerm = c("countsPerm1","countsPerm2"))
+```
+
+| `diffMethod` | Prueba | Nota |
+|---|---|---|
+| `"permute"` (def.) | Permutación sobre la diferencia de asociaciones (Gill et al. 2010) | Recomputa asociaciones en cada permutación |
+| `"fisherTest"` | z-test de Fisher sobre correlaciones | Necesita `n1`,`n2` si pasaste matrices de asociación |
+| `"discordant"` | Método discordante (mezcla de distribuciones) | Usa `discordThresh` (prob. posterior) |
+
+Construimos una red apta para `diffnet` (sin esparsificar) y la analizamos:
+
+```{r}
+#| label: net-for-diffnet
+net_for_diff <- netConstruct(
+  data        = amgut_yes,
+  data2       = amgut_no,
+  measure     = "pearson",
+  filtSamp    = "highestFreq",
+  filtSampPar = list(highestFreq = n_yes),
+  filtTax     = "highestVar",
+  filtTaxPar  = list(highestVar = 50),
+  zeroMethod  = "multRepl",
+  normMethod  = "clr",
+  sparsMethod = "none",        # ← clave: sin esparsificar
+  dissFunc    = "signed",
+  verbose     = 2,
+  seed        = 123456
+)
+
+diff_season <- diffnet(
+  net_for_diff,
+  diffMethod = "fisherTest",   # rápido; bueno para clase. "permute" para rigor
+  adjust     = "lfdr",
+  alpha      = 0.05,
+  seed       = 123456
+)
+
+# Visualizar la red diferencial (solo aristas que cambian)
+plot(diff_season,
+     cexNodes = 0.8,
+     cexLegend = 2.5,
+     cexTitle = 3,
+     legendGroupnames = c("Sin alergias", "Con alergias"))
+```
+
+::: {.callout-tip}
+## Para profundizar — reutilizar el adjust sin recomputar
+Si usaste `"permute"` con muchas permutaciones, puedes **cambiar de método de
+corrección** sin repetir todo pasando `pvalsVec = diff_season$pvalsVec` a una nueva
+llamada de `diffnet`. Igual que en `netCompare`, las matrices permutadas pueden
+guardarse/recargarse con `storeAssoPerm`/`fileLoadAssoPerm`.
+:::
+
+## Ejercicios — §5
+
+1. **(básico)** Cambia `diffMethod` a `"permute"` con `nPerm = 100L`. ¿Aparecen más o
+   menos aristas diferenciales que con `"fisherTest"`?
+2. **(intermedio)** Prueba `adjust = "none"` vs. `"lfdr"`. ¿Cómo cambia el número de
+   aristas? Discute el riesgo de falsos positivos sin corrección.
+3. **(avanzado)** Con `diffMethod = "discordant"`, varía `discordThresh` (0.6, 0.8,
+   0.95). Relaciona el umbral con el control de la tasa de error.
+
+---
+
+# Redes de disimilitud entre muestras {#sec-dissim}
+
+Hasta aquí los **nodos eran taxa**. NetCoMi también construye redes donde los
+**nodos son muestras** y las aristas reflejan **disimilitud** ecológica entre ellas
+(útil para detectar subgrupos de muestras). Basta elegir una `measure` de
+disimilitud.
+
+```{r}
+#| label: dissim-network
+net_diss <- netConstruct(
+  amgut1.filt,
+  measure     = "aitchison",     # también: "bray", "kld", "jsd", "euclidean"
+  filtTax     = "totalReads",
+  filtTaxPar  = list(totalReads = 1000),
+  zeroMethod  = "multRepl",      # Aitchison usa clr → tratar ceros
+  sparsMethod = "knn",           # vecinos más cercanos sobre disimilitudes
+  kNeighbor   = 3,
+  verbose     = 2,
+  seed        = 123456
+)
+
+props_diss <- netAnalyze(net_diss,
+                         clustMethod = "hierarchical",  # típico para muestras
+                         hubPar = "eigenvector",
+                         gcmHeat = FALSE)
+```
+
+::: {.callout-note}
+Para redes de muestras, el clustering jerárquico (`"hierarchical"`) suele ser el
+más natural, y las "comunidades" son **grupos de muestras similares**, no de taxa.
+:::
+
+## Ejercicio — §6
+
+**(intermedio)** Construye la misma red con `measure = "bray"` y compárala
+visualmente con la de Aitchison. ¿Los grupos de muestras son estables al cambiar la
+disimilitud (medida) usada?
+
+---
+
+# Métodos `plot()` y `summary()` {#sec-plot}
+
+NetCoMi define métodos `plot`/`summary` para sus clases: `microNet`,
+`microNetProps` (`plot.microNetProps`), `microNetComp` (`summary.microNetComp`) y
+`diffnet` (`plot.diffnet`). El más usado es `plot.microNetProps`.
+
+```{r}
+#| label: plot-props
+plot(props_season,
+     sameLayout      = TRUE,                # mismo layout en ambos grupos → comparables
+     layoutGroup     = 1,                   # usar el layout del grupo 1 en ambos
+     repulsion       = 0.9,                  # separación de nodos
+     nodeColor       = "cluster",            # colorear por módulo
+     nodeSize        = "eigenvector",        # tamaño ∝ centralidad de autovector
+     labelScale      = FALSE,
+     cexNodes        = 1.5,
+     cexLabels       = 2,
+     cexTitle        = 2.5,
+     hubBorderCol    = "darkgray",
+     title1          = "Sin alergias",
+     title2          = "Con alergias",
+     showTitle       = TRUE,
+     groupNames      = c("Sin alergias", "Con alergias"))
+```
+
+Argumentos útiles de `plot.microNetProps` (consulta `?plot.microNetProps` para la
+lista completa, que es extensa):
+
+| Argumento | Qué controla |
+|---|---|
+| `sameLayout`, `layoutGroup` | Forzar el mismo layout en las dos redes (clave para comparar visualmente) |
+| `nodeColor` | Coloreado: `"cluster"`, `"feature"`, un color fijo… |
+| `nodeSize` | Tamaño por grado, centralidad, abundancia… |
+| `repulsion` | Fuerza de separación del layout |
+| `negDiffCol`, `posCol`/`negCol` | Colores de aristas positivas/negativas |
+| `cexNodes`, `cexLabels`, `cexTitle` | Escalas de nodos, etiquetas y título |
+| `hubBorderCol` | Resaltar el borde de los hubs |
+
+::: {.callout-tip}
+## Para profundizar — comparar es ver lo mismo dos veces
+`sameLayout = TRUE` con `layoutGroup = 1` coloca cada taxón en la **misma posición**
+en ambas redes: las diferencias que ves (aristas que aparecen/desaparecen) son
+reales, no artefactos del algoritmo de layout. Sin esto, dos dibujos del *mismo*
+grafo pueden parecer distintos.
+:::
+
+## Ejercicio — §7
+
+**(básico→avanzado)** Reproduce el `plot` anterior con `nodeColor = "cluster"` y
+luego con un coloreado por filo (`"feature"`, definiendo `featVecCol`). ¿Qué
+historia cuenta cada coloreado sobre los módulos detectados?
+
+---
+
+# Proyecto integrador {#sec-proyecto}
+
+Reúne todo el flujo en un caso completo: **construir, analizar, comparar y
+diferenciar** dos redes (alergias estacionales sí/no), e interpretar
+biológicamente.
+
+```{r}
+#| label: proyecto
+#| eval: false
+library(NetCoMi)
+data("amgut2.filt.phy")
+set.seed(123456)
+
+# 1) Dividir y emparejar tamaños muestrales
+g_yes <- phyloseq::subset_samples(amgut2.filt.phy, SEASONAL_ALLERGIES == "yes")
+g_no  <- phyloseq::subset_samples(amgut2.filt.phy, SEASONAL_ALLERGIES == "no")
+n_yes <- phyloseq::nsamples(g_yes)
+
+# 2) Construcción (dos redes, mismo pipeline) — para netCompare
+net <- netConstruct(g_yes, g_no, measure = "pearson",
+                    filtSamp = "highestFreq", filtSampPar = list(highestFreq = n_yes),
+                    filtTax  = "highestVar",  filtTaxPar  = list(highestVar = 50),
+                    zeroMethod = "multRepl", normMethod = "clr",
+                    sparsMethod = "t-test", adjust = "adaptBH",
+                    dissFunc = "signed", verbose = 1, seed = 123456)
+
+# 3) Análisis
+props <- netAnalyze(net, clustMethod = "cluster_fast_greedy",
+                    hubPar = "eigenvector", gcmHeat = FALSE)
+summary(props, showCentr = "degree", numbNodes = 10)
+
+# 4) Comparación con permutación
+comp <- netCompare(props, permTest = TRUE, nPerm = 100L, adjust = "adaptBH",
+                   seed = 123456, storeAssoPerm = TRUE, fileStoreAssoPerm = "assoPerm")
+summary(comp, groupNames = c("Sin alergias", "Con alergias"))
+
+# 5) Red diferencial (reconstruir SIN esparsificar)
+net_ns <- netConstruct(g_yes, g_no, measure = "pearson",
+                       filtSamp = "highestFreq", filtSampPar = list(highestFreq = n_yes),
+                       filtTax  = "highestVar",  filtTaxPar  = list(highestVar = 50),
+                       zeroMethod = "multRepl", normMethod = "clr",
+                       sparsMethod = "none", dissFunc = "signed",
+                       verbose = 1, seed = 123456)
+dnet <- diffnet(net_ns, diffMethod = "fisherTest", adjust = "lfdr", seed = 123456)
+
+# 6) Visualizaciones
+plot(props, sameLayout = TRUE, layoutGroup = 1,
+     nodeColor = "cluster", nodeSize = "eigenvector",
+     title1 = "Sin alergias", title2 = "Con alergias", cexTitle = 2)
+plot(dnet, cexNodes = 0.8, cexTitle = 2.5,
+     legendGroupnames = c("Sin alergias", "Con alergias"))
+```
+
+**Preguntas de interpretación:**
+
+1. ¿Las propiedades globales (densidad, modularidad, clustering) difieren
+   significativamente entre grupos? ¿Qué implicaría biológicamente una red más densa
+   o más modular en uno de los grupos?
+2. ¿Coinciden los hubs entre grupos (Jaccard)? Un hub que aparece **solo** en un
+   grupo, ¿es un candidato a taxón clave de ese estado?
+3. ¿Qué pares de taxa cambian su asociación (`diffnet`)? ¿Hay un patrón filogenético?
+4. **Crítica metodológica**: ¿qué resultados podrían cambiar si usaras `spring` en
+   vez de `pearson+clr`? ¿Qué conclusiones son **robustas** a esa elección y cuáles
+   son **artefactos del método**?
+
+---
+
+# Soluciones comentadas a los ejercicios {#sec-soluciones}
+
+::: {.callout-note collapse="true"}
+## §2 — netConstruct
+
+1. Subir `thresh` (0.4) deja **menos** aristas (criterio más estricto); bajarlo (0.2)
+   deja **más**. El nº de taxa "remaining" lo fija el filtrado, no el umbral; lo que
+   cambia es la **densidad** de la red.
+2. Con `spieceasi`, igual que SPRING, deja `zeroMethod = "none"` y
+   `normMethod = "none"` (SpiecEasi maneja la transformación internamente) y
+   `sparsMethod = "none"` (devuelve red dispersa). Pasa parámetros vía
+   `measurePar = list(nlambda = 10, ...)`.
+3. Sin `seed`, las dos adyacencias **difieren**: StARS (selección de estabilidad)
+   submuestrea al azar para elegir el parámetro de regularización; sin semilla, ese
+   muestreo cambia y con él la red. Lección: en métodos basados en remuestreo, la
+   semilla es parte de la reproducibilidad, no un adorno.
+:::
+
+::: {.callout-note collapse="true"}
+## §3 — netAnalyze
+
+1. Exigir hub en `degree` **y** `eigenvector` simultáneamente reduce el nº de hubs:
+   un nodo debe superar el cuantil 0.95 en **ambas** distribuciones.
+2. Louvain y fast-greedy optimizan modularidad por vías distintas; suelen dar nº de
+   módulos y modularidad **parecidos pero no idénticos**. La modularidad es propiedad
+   del clustering elegido.
+3. Con `centrLCC = FALSE`, los nodos fuera de la componente conexa mayor reciben
+   centralidad de cercanía/intermediación **0** (no hay caminos hacia ellos dentro de
+   su componente trivial).
+:::
+
+::: {.callout-note collapse="true"}
+## §4 — netCompare
+
+1. `jaccQuant = 0.9` define conjuntos de nodos centrales **más pequeños** (solo el
+   10% superior), lo que típicamente **reduce** el Jaccard y lo hace más sensible.
+2. Recargar matrices con `fileLoadAssoPerm` da p-valores crudos idénticos; solo
+   cambia el ajuste. `BH` suele ser algo más conservador o liberal que `adaptBH`
+   según la proporción estimada de nulos verdaderos.
+3. Densidad global no significativa + GCD significativo ⇒ las redes tienen **similar
+   cantidad** de aristas pero **distinta organización local** (motivos/graphlets
+   diferentes). La diferencia está en la *estructura*, no en la *cantidad*.
+:::
+
+::: {.callout-note collapse="true"}
+## §5 — diffnet
+
+1. `"permute"` suele ser **más conservador** que `"fisherTest"` (no asume normalidad
+   de las correlaciones transformadas); a menudo detecta **menos** aristas, pero más
+   creíbles.
+2. `adjust = "none"` infla los falsos positivos: aparecen muchas aristas
+   "diferenciales" espurias. `"lfdr"` controla el fdr local y deja muchas menos.
+3. Subir `discordThresh` exige mayor probabilidad posterior de discordancia ⇒
+   **menos** aristas, mayor especificidad.
+:::
+
+::: {.callout-note collapse="true"}
+## §6 — disimilitud y §7 — plot
+
+§6: Aitchison (composicional) y Bray-Curtis (abundancia relativa) pueden dar
+agrupamientos de muestras distintos; si los grupos se mantienen, la señal es
+robusta a la elección de disimilitud.
+
+§7: `nodeColor = "cluster"` cuenta la historia de la **organización modular**;
+colorear por filo cuenta la historia **taxonómica**. Que los módulos coincidan (o no)
+con filos es en sí un resultado biológico interesante.
+:::
+
+---
+
+# Notas de reproducibilidad
+
+::: {.callout-important}
+- **Versiones usadas como referencia**: NetCoMi **1.2.0**; R ≥ 4.x. Las firmas de
+  `netConstruct`, `netAnalyze`, `netCompare` y `diffnet` de este tutorial fueron
+  tomadas de la documentación oficial (netcomi.de) para esa versión. **Verifica con
+  `?netConstruct` etc.** en tu instalación, porque los argumentos cambian entre
+  versiones (p. ej. nombres de `zeroMethod`).
+- **Semillas**: SPRING, SpiecEasi y todas las pruebas de permutación usan aleatoriedad.
+  Fija `seed` en `netConstruct`, `netCompare` y `diffnet` para resultados reproducibles.
+- **Tiempo de cómputo**: `permTest = TRUE` con `nPerm = 1000` y métodos de dependencia
+  condicional puede tardar mucho. Usa `cores > 1` y guarda/recarga las matrices
+  permutadas (`storeAssoPerm`/`fileLoadAssoPerm`).
+- **Para ejecutar este `.qmd`**: cambia `eval: false` → `eval: true` en el YAML (o por
+  chunk) tras instalar NetCoMi y sus dependencias.
+:::
+
+```{r}
+#| label: sessioninfo
+#| eval: false
+sessionInfo()   # documenta tu entorno exacto al reportar resultados
+```
+
+::: {.callout-tip}
+## Lectura recomendada
+- Documentación oficial y viñetas: <https://netcomi.de>
+- Artículo: Peschel, Müller, von Mutius, Boulesteix & Depner (2021),
+  *Briefings in Bioinformatics* 22(4):bbaa290.
+- Repositorio: <https://github.com/stefpeschel/NetCoMi>
+:::
